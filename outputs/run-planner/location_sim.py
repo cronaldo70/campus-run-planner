@@ -413,24 +413,30 @@ def hold(point: Point, seconds: float = 4.5) -> None:
         ) from None
 
 
-def stop_simulation() -> None:
+def stop_simulation(timeout: float = 20.0) -> None:
     """Ask the device to drop the simulation, waiting for its reply (phased clear)."""
     from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
     from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
     from pymobiledevice3.services.dvt.instruments.location_simulation import LocationSimulation
 
     async def worker() -> None:
-        serial = await _single_device()
-        async with (
-            UserspaceRsdTunnel(serial=serial) as rsd,
-            DvtProvider(rsd) as dvt,
-            LocationSimulation(dvt) as location,
-        ):
-            async with asyncio.timeout(6):
-                await location.service.invoke("stopLocationSimulation", expects_reply=True)
-            await asyncio.sleep(3)
+        async with asyncio.timeout(timeout):
+            serial = await _single_device()
+            async with (
+                UserspaceRsdTunnel(serial=serial) as rsd,
+                DvtProvider(rsd) as dvt,
+                LocationSimulation(dvt) as location,
+            ):
+                async with asyncio.timeout(6):
+                    await location.service.invoke("stopLocationSimulation", expects_reply=True)
+                await asyncio.sleep(3)
 
-    asyncio.run(worker())
+    try:
+        asyncio.run(worker())
+    except (asyncio.TimeoutError, TimeoutError):
+        raise RuntimeError(
+            "清除模拟定位超时（20 秒未响应）：请确认手机已解锁、开发者模式已开启，且没有多余的规划器窗口占着定位隧道。"
+        ) from None
 
 
 def read_gpx(path) -> list:

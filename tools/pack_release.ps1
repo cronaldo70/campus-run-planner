@@ -1,4 +1,4 @@
-# Build a release zip that can be handed to other people (no venv, no generated tracks).
+﻿# Build a release zip that can be handed to other people (no venv, no generated tracks).
 # ASCII only on purpose: Windows PowerShell 5.1 reads BOM-less files as ANSI.
 param([string]$Version = "v0.12")
 
@@ -48,7 +48,7 @@ $published = Join-Path $stage "outputs\real-run-planner"
 New-Item -ItemType Directory -Path (Join-Path $published "generated") -Force | Out-Null
 Set-Content -Path (Join-Path $published "generated\.gitkeep") -Value ""
 Get-ChildItem -Path $published -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
-Get-ChildItem -Path (Join-Path $published "generated") -Filter "*.gpx" | Remove-Item -Force
+Get-ChildItem -Path (Join-Path $published "generated") -File | Where-Object { $_.Name -ne ".gitkeep" } | Remove-Item -Force
 
 # nobody needs caches, map backups or stale tracks in a zip they just unzip and run
 Get-ChildItem -Path $stage -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force

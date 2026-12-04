@@ -37,18 +37,49 @@ AREA_TYPES = {
     "university", "college", "school", "kindergarten", "dormitory", "house",
     "yes", "hospital", "pitch", "cafe", "hotel", "public_bath", "pavilion",
     "sports_centre", "stadium", "canteen", "library", "office", "retail",
+    "square", "gate", "shower", "restaurant", "post_office",
 }
+NODE_TYPES = {"public_bath", "cafe", "books", "copyshop", "telecommunication", "hospital", "restaurant"}
+WATER_LANDMARKS = {"鹅池"}
 SKIP_NAMES = {
     "安大磬苑校区", "中国（安徽）自由贸易试验区合肥片区", "世茂翡翠首府", "东湖高新合肥创新中心",
     "禹洲·翡翠湖郡", "绿城翡翠湖玫瑰园(南区)", "翡翠云璟", "高校三创园",
     "翡翠湖迎宾馆", "九龙路", "集贤路", "集贤路辅路", "容成路", "姜家湖路",
     "城东湖路", "紫云路", "翡翠路", "繁华大道", "幸福大街", "独秀大道", "环翠路",
     "至坚路", "至诚大道", "汤口路", "九龙", "九龙园", "京港高速线", "合肥轨道交通3号线",
-    "金源热电厂专用线", "肥西-众兴", "古埂河", "鹅池",
+    "金源热电厂专用线", "肥西-众兴", "古埂河", "翡翠湖", "安徽大学(磬苑校区)",
+}
+# Compound OSM names -> extra standalone names students / the app actually use.
+SPLIT_ALIASES = {
+    "社科A、B楼": ("社科A楼", "社科B楼", "社科AB楼", "社科楼"),
+    "社科C、D楼": ("社科C楼", "社科D楼", "社科CD楼"),
+    "适之楼（大学生活动中心）": ("适之楼", "大学生活动中心", "学生活动中心", "大活"),
+    "餐饮部基建处": ("餐饮部", "基建处"),
+}
+# Verified on-campus POIs visible in AMap screenshots (work/shot-*.png, now-live2.png,
+# phone_now.png, work/records/record2.png) that OSM does not name separately.
+EXTRA_POIS = (
+    ("名人景观墙碑记", (100.0, 22.0)),
+    ("名人景观墙", (100.0, 22.0)),
+    ("文创中心", (-330.0, 48.0)),
+    ("后勤服务中心", (-265.0, 345.0)),
+    ("新闻传播学院", (200.0, -265.0)),
+    ("法学院", (327.0, -344.0)),
+    ("社会与政治学院", (291.0, -399.0)),
+    ("管理学院", (310.0, -400.0)),
+    ("人工智能学院", (443.0, -978.0)),
+    ("物质科学与信息技术研究院", (225.0, 608.0)),
+)
+# Unnamed on-campus sports pitches in OSM with verified positions.
+UNNAMED_WAY_NAMES = {
+    "1501688894": ("南体育场", "南足球场", "南操场"),
+    "486266647": ("北篮球场",),
+    "486266806": ("北篮球场",),
 }
 MAX_SPAN = 420.0          # metres; anything longer is a road or a land parcel
 SIDE_MIN_SPAN = 25.0      # only emit 东侧/西侧/… for buildings this wide
-SNAP_LIMIT = 70.0         # a checkpoint farther than this from any road is useless
+SNAP_LIMIT = 75.0         # a checkpoint farther than this from any road is useless
+PATH_NEAREST = 2.0        # keep road preference aligned with pedestrian_routes.Network
 
 DIRECTIONS = ("东", "西", "南", "北")
 
@@ -67,28 +98,79 @@ def ring_contains(points, p, boundary=True):
     return inside
 
 
+def _feature_names(tags, way_id=None):
+    names = []
+    name = (tags.get("name:zh") or tags.get("name") or "").strip()
+    if name and name not in SKIP_NAMES:
+        names.append(name)
+        names.extend(SPLIT_ALIASES.get(name, ()))
+    dept = (tags.get("department") or "").strip()
+    if dept:
+        dept = dept.removeprefix("zh::").strip()
+        if dept and dept not in names and dept not in SKIP_NAMES:
+            names.append(dept)
+    if way_id in UNNAMED_WAY_NAMES:
+        for extra in UNNAMED_WAY_NAMES[way_id]:
+            if extra not in names:
+                names.append(extra)
+    return names
+
+
 def load_features():
     tree = ET.parse(OSM)
     root = tree.getroot()
     nodes = {}
-    for node in root.findall("node"):
-        nodes[node.get("id")] = (float(node.get("lat")), float(node.get("lon")))
-
     features = []
+    for node in root.findall("node"):
+        lat, lon = float(node.get("lat")), float(node.get("lon"))
+        pt = project(lat, lon)
+        nodes[node.get("id")] = (lat, lon)
+        tags = {t.get("k"): t.get("v") for t in node.findall("tag")}
+        name = (tags.get("name:zh") or tags.get("name") or "").strip()
+        kind = tags.get("amenity") or tags.get("shop") or tags.get("barrier") or ""
+        if name and name not in SKIP_NAMES and kind in NODE_TYPES:
+            features.append({"name": name, "points": [pt], "span": 0.0, "kind": kind})
+
+    way_points = {}
     for way in root.findall("way"):
+        wid = way.get("id")
         tags = {t.get("k"): t.get("v") for t in way.findall("tag")}
-        name = (tags.get("name") or "").strip()
-        if not name or name in SKIP_NAMES:
-            continue
-        kind = tags.get("building") or tags.get("amenity") or tags.get("leisure") or ""
-        if kind not in AREA_TYPES:
-            continue
         pts = []
         for nd in way.findall("nd"):
             ref = nd.get("ref")
             if ref in nodes:
                 lat, lon = nodes[ref]
                 pts.append(project(lat, lon))
+        if pts:
+            way_points[wid] = pts
+        names = _feature_names(tags, wid)
+        if not names or len(pts) < 2:
+            continue
+        kind = (tags.get("building") or tags.get("amenity") or tags.get("leisure")
+                or tags.get("place") or tags.get("barrier") or "")
+        is_water_landmark = tags.get("natural") == "water" and any(n in WATER_LANDMARKS for n in names)
+        if kind not in AREA_TYPES and not is_water_landmark and wid not in UNNAMED_WAY_NAMES:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        span = max(max(xs) - min(xs), max(ys) - min(ys))
+        if span > MAX_SPAN:
+            continue
+        for fname in names:
+            features.append({"name": fname, "points": pts, "span": span, "kind": kind or "water"})
+
+    for rel in root.findall("relation"):
+        tags = {t.get("k"): t.get("v") for t in rel.findall("tag")}
+        if tags.get("type") != "multipolygon":
+            continue
+        names = _feature_names(tags)
+        kind = tags.get("building") or tags.get("amenity") or tags.get("leisure") or ""
+        if not names or kind not in AREA_TYPES:
+            continue
+        pts = []
+        for member in rel.findall("member"):
+            if member.get("type") == "way" and member.get("ref") in way_points:
+                pts.extend(way_points[member.get("ref")])
         if len(pts) < 3:
             continue
         xs = [p[0] for p in pts]
@@ -96,7 +178,11 @@ def load_features():
         span = max(max(xs) - min(xs), max(ys) - min(ys))
         if span > MAX_SPAN:
             continue
-        features.append({"name": name, "points": pts, "span": span, "kind": kind})
+        for fname in names:
+            features.append({"name": fname, "points": pts, "span": span, "kind": kind})
+
+    for name, pt in EXTRA_POIS:
+        features.append({"name": name, "points": [pt], "span": 0.0, "kind": "poi"})
     return features
 
 
@@ -107,7 +193,7 @@ def candidates(feature):
     ys = [p[1] for p in pts]
     cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
     out = [(feature["name"], (cx, cy))]
-    if feature["span"] >= SIDE_MIN_SPAN:
+    if feature["span"] >= SIDE_MIN_SPAN and feature["kind"] != "gate":
         east, west = max(xs), min(xs)
         north, south = max(ys), min(ys)
         out += [
@@ -140,9 +226,10 @@ def nearest_clear(network, rings, point, limit):
             continue
         if any(ring_contains(ring, snapped) for ring in rings):
             continue
-        if best is None or offset < best[0]:
-            best = (offset, snapped)
-    return best
+        rank = offset * (1.0 if segment.style == "road" else PATH_NEAREST)
+        if best is None or rank < best[0]:
+            best = (rank, snapped, offset)
+    return (best[2], best[1]) if best is not None else None
 
 
 def main():
@@ -157,12 +244,14 @@ def main():
     blockers = [outer for kind, outer, holes in data["areas"] if kind in {"building", "water"}]
 
     features = load_features()
-    print(f"named area features: {len(features)}")
+    print(f"named area/node/relation features: {len(features)}")
 
     labels: dict[str, tuple[float, float]] = {}
     skipped_outside = skipped_far = 0
     for feature in features:
-        for name, point in candidates(feature):
+        cands = candidates(feature)
+        feature_snapped: dict[str, tuple[float, float]] = {}
+        for name, point in cands:
             if not any(ring_contains(ring, point) for ring in campus):
                 skipped_outside += 1
                 continue
@@ -170,19 +259,42 @@ def main():
             if found is None:
                 skipped_far += 1
                 continue
+            feature_snapped[name] = found[1]
             labels.setdefault(name, found[1])
+        # Large sports fields (e.g. 110x130 m) can have centroids > SNAP_LIMIT from
+        # perimeter roads while their side/gate points snap cleanly; fall back to the
+        # closest snapped side so the base name itself is still resolvable.
+        base_name, base_pt = cands[0]
+        if base_name not in feature_snapped and feature_snapped:
+            best_pt = min(feature_snapped.values(), key=lambda pt: math.dist(pt, base_pt))
+            labels.setdefault(base_name, best_pt)
 
     existing = {name: tuple(point) for name, point in data["labels"]}
-    added = {name: pt for name, pt in labels.items() if name not in existing}
-    merged = dict(existing)
+    resnapped = 0
+    cleaned_existing = {}
+    for name, pt in existing.items():
+        blocked = any(ring_contains(ring, pt) for ring in blockers)
+        near = network.nearest(pt)
+        far = near is None or near.offset > 35.0
+        if blocked or far:
+            found = nearest_clear(network, blockers, pt, SNAP_LIMIT)
+            if found is not None:
+                cleaned_existing[name] = found[1]
+                resnapped += 1
+                continue
+        cleaned_existing[name] = pt
+
+    added = {name: pt for name, pt in labels.items() if name not in cleaned_existing}
+    merged = dict(cleaned_existing)
     merged.update(added)
 
-    print(f"existing labels: {len(existing)}")
-    print(f"generated (snapped): {len(labels)}  added: {len(added)}")
+    print(f"existing labels: {len(existing)} (re-snapped blocked/far: {resnapped})")
+    print(f"generated (snapped): {len(labels)}  added: {len(added)}  total: {len(merged)}")
     print(f"skipped outside campus: {skipped_outside}, too far from road: {skipped_far}")
 
     backup = TARGET.with_suffix(".json.bak")
-    shutil.copy2(TARGET, backup)
+    if not backup.exists():
+        shutil.copy2(TARGET, backup)
     data["labels"] = sorted(
         ([name, [round(x, 2), round(y, 2)]] for name, (x, y) in merged.items()),
         key=lambda item: item[0],
@@ -190,10 +302,13 @@ def main():
     TARGET.write_text(
         json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
     )
-    print(f"wrote {TARGET} ({TARGET.stat().st_size} bytes), backup at {backup.name}")
+    print(f"wrote {TARGET} ({TARGET.stat().st_size} bytes)")
 
     # Show what a few interesting names resolved to.
-    for probe in ("人文楼", "人文楼东侧", "行政楼", "艺术楼", "理工C楼", "蕙园3栋", "文典阁西门"):
+    for probe in ("人文楼", "人文楼东侧", "行政楼", "艺术楼", "理工C楼", "蕙园3栋",
+                  "文典阁西门", "鸣磬广场", "杏坛广场", "东门", "北门", "梧桐园",
+                  "鹅池", "社科A楼", "适之楼", "大学生活动中心", "名人景观墙碑记",
+                  "计算机科学与技术学院", "法学院", "北篮球场", "南体育场"):
         point = merged.get(probe)
         print(f"  {probe}: {'missing' if point is None else f'({point[0]:.1f}, {point[1]:.1f})'}")
 

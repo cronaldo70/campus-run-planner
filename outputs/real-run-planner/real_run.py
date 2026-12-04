@@ -15,7 +15,17 @@ from webbrowser import open as open_url
 import real_position
 import real_run_sim as bridge
 from pedestrian_routes import Network, Ring
-from read_checkpoints import APPROXIMATE_LABELS, read_checkpoints
+from read_checkpoints import (
+    APPROXIMATE_LABELS,
+    clear_learned,
+    load_learned,
+    locate_unknown_checkpoints,
+    merge_labels,
+    note_unresolved,
+    read_screen_entries,
+    resolve,
+    save_learned,
+)
 
 
 PAPER = "#f5f5ef"
@@ -35,7 +45,7 @@ LANDMARKS = {
     "蕙园1栋", "校医院", "西门", "北门", "东门", "南门", "人文楼", "行政楼", "艺术楼",
 }
 LABEL_RADIUS = 70.0
-VERSION = "0.13"
+VERSION = "0.14"
 APP_BUNDLE = "com.lepao.lptiyu"
 
 
@@ -48,6 +58,7 @@ class Planner:
         self.network = self.campus_network
         self.local_network = None
         self.points = {}
+        self.extra_checkpoint_points = {}
         self.via = []
         self.mode = 0
         self.checkpoints = []
@@ -123,7 +134,11 @@ class Planner:
         menu = tk.Menu(root)
         tools = tk.Menu(menu, tearoff=0)
         tools.add_command(label="环境自检（Python / 依赖 / 手机连接）", command=self.run_doctor)
+        tools.add_command(label="重启 Apple USB 服务（修复连不上手机）", command=self.restart_apple_usb)
         tools.add_command(label="打开旧版规划器（只画路线，不连手机）", command=self.open_legacy_planner)
+        tools.add_separator()
+        tools.add_command(label="校准当前打卡点坐标（三点测距）", command=self.calibrate_checkpoints)
+        tools.add_command(label="清除已学习打卡点缓存", command=self.clear_learned_cache)
         tools.add_separator()
         tools.add_command(label="打开生成的轨迹目录", command=self.open_generated)
         menu.add_cascade(label="工具", menu=tools)
@@ -150,6 +165,32 @@ class Planner:
         subprocess.Popen([self.python_exe(True), "-B", str(script)], cwd=str(script.parent.parent),
                          creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
 
+    def restart_apple_usb(self):
+        """Kill stale AppleMobileDevice processes contending for port 27015 and relaunch Apple Devices."""
+        def task(progress):
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            progress("正在清理残留的 Apple USB 服务进程…")
+            for image in ("AppleMobileDeviceProcess.exe", "AppleMobileDeviceLauncher.exe"):
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", image],
+                    capture_output=True, stdin=subprocess.DEVNULL, creationflags=flags, timeout=10,
+                )
+            time.sleep(2.5)
+            progress("正在重新拉起 Apple Devices…")
+            subprocess.Popen(
+                ["explorer.exe", r"shell:AppsFolder\AppleInc.AppleDevices_nzyj5cx40ttqa!App"],
+                creationflags=flags,
+            )
+            time.sleep(3.5)
+            return "已重启 Apple USB 服务。请解锁 iPhone（如弹窗请点「信任」），再点「读取真实起点」。"
+
+        self.read_usb(
+            task,
+            lambda msg: self.phone_status.configure(text=msg, fg=GREEN),
+            "正在重启 Apple USB 服务…",
+            show_dialog=True,
+        )
+
     def open_legacy_planner(self):
         script = Path(__file__).resolve().parent.parent / "run-planner" / "run_planner.py"
         if not script.is_file():
@@ -168,11 +209,13 @@ class Planner:
                  "https://github.com/cronaldo70/campus-run-planner")
 
     def about(self):
+        learned = len(load_learned())
+        extra = f"（另含 {learned} 个已学习/校准点）" if learned else ""
         messagebox.showinfo(
             "关于",
             f"校园实跑路线规划 v{VERSION}\n"
             "安徽大学 · 磬苑校区\n\n"
-            f"底图：OpenStreetMap（ODbL）+ 570 个打卡点名\n"
+            f"底图：OpenStreetMap（ODbL）+ {len(self.data['labels'])} 个打卡点名{extra}\n"
             f"目标 App：步道乐跑（{APP_BUNDLE}）\n"
             "定位回放：pymobiledevice3 DVT LocationSimulation\n\n"
             "「开始乐跑」要在手机上自己点 —— 电脑这边点不了屏幕。",
@@ -180,61 +223,156 @@ class Planner:
         )
 
     def build_controls(self, side):
-        self.label(side, "路线标点", size=13, bold=True).pack(fill="x")
+        self.label(side, "路线标点", size=12, bold=True).pack(fill="x")
         self.read_button = ttk.Button(side, text="读取手机打卡点（自动规划）", command=self.read_phone)
-        self.read_button.pack(fill="x", pady=(4, 3))
+        self.read_button.pack(fill="x", pady=(4, 2))
         self.position_button = ttk.Button(side, text="读取真实起点（自动）", command=self.read_position)
-        self.position_button.pack(fill="x", pady=(0, 3))
-        self.label(side, "起点不用手输：把步道乐跑停在打卡点列表页点上面那个按钮，"
-                         "会按「距你 N 米」自动反推位置。", size=9, wraplength=230, justify="left").pack(fill="x", pady=(2, 8))
-        self.label(side, "路线画好后点右下角「模拟跑这条路线」。", size=9, wraplength=230,
-                   justify="left").pack(fill="x", pady=(0, 6))
-        self.label(side, "先选左边的按钮，再点地图上的道路。", size=9).pack(fill="x", pady=(2, 8))
+        self.position_button.pack(fill="x", pady=(0, 4))
+        # Place phone read status directly under the two phone buttons so progress and
+        # errors are ALWAYS visible without being clipped off the bottom edge.
+        self.phone_status = self.label(
+            side,
+            "手机停在「乐跑」打卡点页，先读打卡点再读起点。",
+            bg="#f0f4f1", fg=INK, size=9, wraplength=235, justify="left", padx=6, pady=5,
+        )
+        self.phone_status.pack(fill="x", pady=(0, 6))
+
         self.buttons = []
         for key, name in enumerate(NAMES[:5]):
             button = ttk.Button(side, text=name, command=lambda key=key: self.select(key))
-            button.pack(fill="x", pady=2)
+            button.pack(fill="x", pady=1)
             self.buttons.append(button)
-        ttk.Button(side, text="撤销最后一个途经点", command=self.undo_via).pack(fill="x", pady=(2, 6))
-        tk.Checkbutton(side, text="跑回起点", variable=self.loop, bg=WHITE, command=self.replan).pack(anchor="w")
-        tk.Checkbutton(side, text="仅限校区内", variable=self.campus_only, bg=WHITE,
-                       command=self.change_boundary).pack(anchor="w")
+        ttk.Button(side, text="撤销最后一个途经点", command=self.undo_via).pack(fill="x", pady=(1, 4))
+        toggles = tk.Frame(side, bg=WHITE)
+        toggles.pack(fill="x")
+        tk.Checkbutton(toggles, text="跑回起点", variable=self.loop, bg=WHITE, command=self.replan).pack(side="left")
+        tk.Checkbutton(toggles, text="仅限校区内", variable=self.campus_only, bg=WHITE,
+                       command=self.change_boundary).pack(side="left", padx=(8, 0))
 
-        ttk.Separator(side).pack(fill="x", pady=10)
-        self.label(side, "临时封路", size=13, bold=True).pack(fill="x")
-        ttk.Button(side, text="封闭 / 恢复一段路", command=lambda: self.select(5)).pack(fill="x", pady=(4, 3))
-        self.label(side, "在地图上点路段，再点一次可恢复。", size=9).pack(fill="x")
-        ttk.Separator(side).pack(fill="x", pady=10)
+        ttk.Separator(side).pack(fill="x", pady=6)
+        closure_row = tk.Frame(side, bg=WHITE)
+        closure_row.pack(fill="x")
+        ttk.Button(closure_row, text="封闭 / 恢复一段路", command=lambda: self.select(5)).pack(fill="x")
+        ttk.Separator(side).pack(fill="x", pady=6)
+
         minimum = tk.Frame(side, bg=WHITE)
         minimum.pack(fill="x")
         self.label(minimum, "最低里程").pack(side="left")
         ttk.Entry(minimum, textvariable=self.minimum, width=6).pack(side="left", padx=6)
         self.label(minimum, "公里").pack(side="left")
         pace_row = tk.Frame(side, bg=WHITE)
-        pace_row.pack(fill="x", pady=(4, 0))
+        pace_row.pack(fill="x", pady=(3, 0))
         self.label(pace_row, "目标配速").pack(side="left")
         ttk.Entry(pace_row, textvariable=self.pace, width=6).pack(side="left", padx=6)
         self.label(pace_row, "分:秒 / 公里").pack(side="left")
-        self.distance = self.label(side, "—", size=20, fg=GREEN, bold=True)
-        self.distance.pack(fill="x", pady=(7, 1))
-        self.status = self.label(side, "", size=9, wraplength=230, justify="left")
+
+        ttk.Button(side, text="重选标点", command=self.reset).pack(side="bottom", fill="x", pady=(4, 0))
+        self.distance = self.label(side, "—", size=18, fg=GREEN, bold=True)
+        self.distance.pack(fill="x", pady=(6, 1))
+        self.status = self.label(side, "", size=9, wraplength=235, justify="left")
         self.status.pack(fill="x")
-        self.phone_status = self.label(side, "", size=9, wraplength=230, justify="left")
-        self.phone_status.pack(fill="x", pady=(6, 0))
-        ttk.Button(side, text="重选标点", command=self.reset).pack(side="bottom", fill="x")
 
     def select(self, mode):
         self.mode = mode
         self.hint.configure(text=f"在地图上选择：{self.selection_name()}")
 
     def selection_name(self):
+        if isinstance(self.mode, tuple) and self.mode[0] == "cp":
+            idx = self.mode[1]
+            if 1 <= idx <= len(self.checkpoints):
+                return self.checkpoints[idx - 1][0]
         if self.mode in (1, 2) and len(self.checkpoints) >= self.mode:
             return self.checkpoints[self.mode - 1][0]
         return NAMES[self.mode]
 
+    def _checkpoint_point(self, index, default_point):
+        if index <= 2:
+            return self.points.get(index, default_point)
+        return self.extra_checkpoint_points.get(index, default_point)
+
     def read_phone(self):
-        labels = {name: tuple(point) for name, point in self.data["labels"]}
-        self.read_usb(lambda: read_checkpoints(labels), self.apply_phone_result, "正在读取打卡点… 请保持手机解锁。")
+        def task(progress):
+            base_labels = {name: tuple(point) for name, point in self.data["labels"]}
+            lookup = merge_labels(base_labels)
+            entries, running, _size, _boxes = read_screen_entries(None)
+            resolved = [(entry.name, resolve(lookup, entry.name)) for entry in entries]
+            unknown_with_dist = [
+                entry.name for entry, (_name, pt) in zip(entries, resolved)
+                if pt is None and entry.metres is not None
+            ]
+            ranged_names: list[str] = []
+            warning = ""
+            # Automatically trilaterate unknown checkpoints when the app is on the pre-run
+            # screen (never move simulated location during an active run!).
+            if unknown_with_dist and not running:
+                progress(
+                    f"发现 {len(unknown_with_dist)} 个底图未收录打卡点（"
+                    + "、".join(unknown_with_dist)
+                    + "），正在自动三点测距定位（约 20 秒，请勿点开始乐跑）…"
+                )
+                try:
+                    solved = locate_unknown_checkpoints(
+                        unknown_with_dist,
+                        self.data,
+                        self.campus_network,
+                        site=self.site,
+                        settle=5.0,
+                        progress=progress,
+                        persist=True,
+                    )
+                    if solved:
+                        updated = []
+                        for name, pt in resolved:
+                            if pt is None and name in solved:
+                                updated.append((name, solved[name]["point"]))
+                                ranged_names.append(name)
+                            else:
+                                updated.append((name, pt))
+                        resolved = updated
+                except Exception as error:
+                    warning = f"自动测距未完成（{error}），可在地图手动标点。"
+            note_unresolved([name for name, point in resolved if point is None])
+            return {"checkpoints": resolved, "ranged": ranged_names, "warning": warning}
+
+        self.read_usb(task, self.apply_phone_result, "正在读取打卡点… 请保持手机解锁。")
+
+    def calibrate_checkpoints(self):
+        def task(progress):
+            entries, running, _size, _boxes = read_screen_entries(None)
+            if running:
+                raise ValueError("检测到正在跑步中，不能在校准时移动模拟定位；请先结束本次跑步。")
+            targets = [entry.name for entry in entries if entry.metres is not None]
+            if not targets:
+                raise ValueError("屏幕上没有带「距你 N 米」的打卡点，请把步道乐跑停在开跑前的打卡点列表页。")
+            progress("正在三点测距校准当前打卡点坐标（约 20 秒，请勿点开始乐跑）…")
+            solved = locate_unknown_checkpoints(
+                targets,
+                self.data,
+                self.campus_network,
+                site=self.site,
+                settle=5.0,
+                progress=progress,
+                persist=True,
+            )
+            if not solved:
+                raise ValueError("三点测距未能解出有效坐标（请确认手机停在准备页且已开启开发者模式）。")
+            base_labels = {name: tuple(point) for name, point in self.data["labels"]}
+            lookup = merge_labels(base_labels)
+            resolved = [(entry.name, solved[entry.name]["point"] if entry.name in solved else resolve(lookup, entry.name))
+                        for entry in entries]
+            return {"checkpoints": resolved, "ranged": list(solved.keys()), "warning": ""}
+
+        self.read_usb(
+            task,
+            self.apply_phone_result,
+            "正在准备校准打卡点坐标… 请让手机停在「开始乐跑」前的打卡点列表页。",
+        )
+
+    def clear_learned_cache(self):
+        if clear_learned():
+            self.phone_status.configure(text="已清除本地学习/校准的打卡点缓存。", fg=INK)
+        else:
+            self.phone_status.configure(text="当前没有已学习的打卡点缓存。", fg=INK)
 
     def read_position(self):
         self.read_usb(self.auto_start, self.apply_position_fix,
@@ -242,96 +380,182 @@ class Planner:
                       "请让步道乐跑停在「乐跑」打卡点列表页。")
 
     def stations(self):
-        """Name -> map position for everything we can place."""
-        found = {name: tuple(point) for name, point in self.data["labels"]}
-        found.update({name: tuple(point) for name, point in self.checkpoints if point is not None})
+        """Name -> map position for everything we can place (including learned & manual pins)."""
+        base = {name: tuple(point) for name, point in self.data["labels"]}
+        found = merge_labels(base)
+        for index, (name, point) in enumerate(self.checkpoints, 1):
+            chosen = self._checkpoint_point(index, point)
+            if chosen is not None:
+                found[name] = tuple(chosen)
         return found
 
-    def auto_start(self):
-        # The app measures distances from whatever position the phone believes
-        # it has. A previous simulated run can leave it parked kilometres away,
-        # so clear the fake position first and let Core Location settle.
+    def auto_start(self, progress=None):
+        say = progress or (lambda _msg: None)
+        # First check USB connectivity quickly via screenshot/restore: if no iPhone is
+        # visible or Developer Mode is off, fail immediately instead of sleeping 3 s.
+        restore_error = ""
+        say("正在清除上次模拟定位…")
         try:
             bridge.restore()
-        except Exception:
-            pass
-        time.sleep(3.0)
+            say("模拟定位已清除，等待 3 秒让手机定位回落…")
+            time.sleep(3.0)
+        except Exception as error:
+            restore_error = str(error) or type(error).__name__
+            low = restore_error.lower()
+            if ("连接" in restore_error or "usbmux" in low or "device" in low
+                    or "apple removed" in low or "invalidservice" in low or "developer" in low):
+                # Trigger capture_usb_screen right away so the user gets our clean,
+                # specific USB / Apple-service / Developer-Mode diagnosis with zero wait.
+                from phone_screen import capture_usb_screen
+
+                capture_usb_screen()
+            # Otherwise (e.g. no active simulation to stop) proceed directly to screenshot.
+        say("正在截屏识别打卡点距离与蓝点位置…")
         known = self.stations()
-        try:
-            return real_position.read_and_resolve(
-                known, known,
-                inside=self.site.inside, road=self.site.road, blocked=self.site.blocked,
-                last=self.points.get(0),
-            )
-        except ValueError as error:
-            raise ValueError(f"{error}（现在能对上路网的打卡点："
-                             f"{sum(1 for name, _ in self.checkpoints if name in known) or 0} 个）") from None
+        for attempt in range(2):
+            try:
+                return real_position.read_and_resolve(
+                    known, known,
+                    inside=self.site.inside, road=self.site.road, blocked=self.site.blocked,
+                    last=self.points.get(0),
+                )
+            except ValueError as error:
+                message = str(error)
+                if attempt == 0 and "公里" in message and "模拟跑" in message:
+                    say("手机刚恢复真实定位，App 距离尚未刷新，再等 4 秒自动重读…")
+                    time.sleep(4.0)
+                    continue
+                extra = f"；另外清除模拟定位时出错：{restore_error}" if restore_error else ""
+                matched_cnt = sum(1 for name, _ in self.checkpoints if resolve(known, name) is not None)
+                raise ValueError(f"{message}{extra}（当前路网可识别本次打卡点：{matched_cnt} 个）") from None
 
     def apply_position_fix(self, fix):
-        point = fix.point
+        raw_point = fix.point
         x0, y0, x1, y1 = self.data["bounds"]
-        if not (x0 <= point[0] <= x1 and y0 <= point[1] <= y1):
+        if not (x0 <= raw_point[0] <= x1 and y0 <= raw_point[1] <= y1):
             self.phone_status.configure(text="算出来的位置在地图范围外，请在地图上点选起点。", fg=RED)
             return
-        position = self.network.nearest(point)
+        raw_blocked = self.site.blocked(raw_point)
+        position = self.network.nearest(raw_point)
         offset = position.offset if position is not None else 999.0
-        if position is not None and offset <= 45:
-            point = position.point
+        snap_limit = 65.0 if raw_blocked == "建筑" else 45.0
+        point = position.point if (position is not None and offset <= snap_limit) else raw_point
         self.points[0] = point
-        notes = [f"起点已自动算出（{fix.method}）：地图坐标 ({point[0]:.0f}, {point[1]:.0f})，"
-                 f"离可跑路段 {offset:.0f} 米。"]
+        if raw_blocked == "建筑" and position is not None and offset <= snap_limit:
+            notes = [f"起点已自动算出（{fix.method}）：定位在楼内，已吸附到楼外可跑路段 ({point[0]:.0f}, {point[1]:.0f})（距室内 {offset:.0f} 米）。"]
+        else:
+            notes = [f"起点已自动算出（{fix.method}）：地图坐标 ({point[0]:.0f}, {point[1]:.0f})，"
+                     f"离可跑路段 {offset:.0f} 米。"]
         if fix.note:
             notes.append(fix.note)
-        self.phone_status.configure(text=" ".join(notes), fg=INK if offset <= 45 else RED)
+        self.phone_status.configure(text=" ".join(notes), fg=INK if offset <= snap_limit else RED)
         self.select(self.next_selection())
         self.replan()
 
-    def read_usb(self, read, apply, message):
+    def read_usb(self, read, apply, message, *, show_dialog=True):
         if self.usb_read is not None:
             return
         responses = queue.Queue()
         self.usb_read = responses
         self.discard_usb_result = False
+        deadline = time.monotonic() + 150.0
+        orig_read_text = self.read_button.cget("text")
+        orig_pos_text = self.position_button.cget("text")
+
+        def restore_buttons():
+            self.read_button.configure(state="normal", text=orig_read_text)
+            self.position_button.configure(state="normal", text=orig_pos_text)
+
+        def post_progress(text):
+            responses.put(("progress", text, ""))
 
         def worker():
             try:
-                responses.put((read(), ""))
+                try:
+                    value = read(post_progress)
+                except TypeError:
+                    value = read()
+                responses.put(("done", value, ""))
             except Exception as error:
-                responses.put((None, str(error) or type(error).__name__))
+                responses.put(("done", None, str(error) or type(error).__name__))
 
         def poll():
-            try:
-                result, error = responses.get_nowait()
-            except queue.Empty:
-                self.root.after(100, poll)
+            if self.usb_read is not responses:
                 return
-            self.usb_read = None
-            self.read_button.configure(state="normal")
-            self.position_button.configure(state="normal")
-            if self.discard_usb_result:
+            while True:
+                try:
+                    kind, payload, error = responses.get_nowait()
+                except queue.Empty:
+                    if time.monotonic() > deadline:
+                        self.usb_read = None
+                        restore_buttons()
+                        if not self.discard_usb_result:
+                            timeout_msg = "读取超时（超过 150 秒）：请检查 USB 连接或关掉多余的规划器窗口后重试。"
+                            self.phone_status.configure(text=timeout_msg, fg=RED)
+                            self.hint.configure(text=timeout_msg, fg=RED)
+                            if show_dialog:
+                                messagebox.showwarning("读取超时", timeout_msg, parent=self.root)
+                        return
+                    self.root.after(100, poll)
+                    return
+                if kind == "progress":
+                    if not self.discard_usb_result:
+                        self.phone_status.configure(text=payload, fg=INK)
+                        self.hint.configure(text=payload.splitlines()[0], fg=GREEN)
+                    continue
+                self.usb_read = None
+                restore_buttons()
+                if self.discard_usb_result:
+                    return
+                if payload is None:
+                    self.phone_status.configure(text=error, fg=RED)
+                    self.hint.configure(text=error.splitlines()[0], fg=RED)
+                    if show_dialog:
+                        messagebox.showwarning("读取手机失败", error, parent=self.root)
+                    return
+                self.hint.configure(fg=GREEN)
+                apply(payload)
                 return
-            if result is None:
-                self.phone_status.configure(text=error, fg=RED)
-                return
-            apply(result)
 
         self.read_button.configure(state="disabled")
         self.position_button.configure(state="disabled")
+        if "起点" in message:
+            self.position_button.configure(text="正在读取起点…")
+        elif "打卡点" in message:
+            self.read_button.configure(text="正在读取打卡点…")
         self.phone_status.configure(text=message, fg=INK)
+        self.hint.configure(text=message.splitlines()[0], fg=GREEN)
         threading.Thread(target=worker, daemon=True).start()
         self.root.after(100, poll)
 
-    def apply_phone_result(self, checkpoints):
+    def apply_phone_result(self, payload):
+        if isinstance(payload, dict):
+            checkpoints = payload["checkpoints"]
+            ranged = payload.get("ranged") or []
+            warning = payload.get("warning") or ""
+        else:
+            checkpoints = payload
+            ranged = []
+            warning = ""
         self.checkpoints = checkpoints
         self.points.pop(1, None)
         self.points.pop(2, None)
         self.points.pop(3, None)
+        self.extra_checkpoint_points.clear()
         self.via.clear()
         self.loop.set(False)
+        learned = load_learned()
         names = "、".join(name for name, _ in checkpoints)
         unmapped = [name for name, point in checkpoints if point is None]
-        approximate = [name for name, point in checkpoints if point is not None and name in APPROXIMATE_LABELS]
+        approximate = [
+            name for name, point in checkpoints
+            if point is not None and name in APPROXIMATE_LABELS and name not in learned and name not in ranged
+        ]
         notes = [f"本次读到 {names}。"]
+        if ranged:
+            notes.append("已自动三点测距定位并记住 " + "、".join(ranged) + "。")
+        if warning:
+            notes.append(warning)
         if unmapped:
             notes.append("请在地图标记 " + "、".join(unmapped) + "。")
         if approximate:
@@ -346,12 +570,15 @@ class Planner:
         if 0 not in self.points:
             return 0
         checkpoints = self.checkpoints or [("", None), ("", None)]
-        return next((key for key, (_, point) in enumerate(checkpoints, 1)
-                     if point is None and key not in self.points), 4)
+        for key, (_, point) in enumerate(checkpoints, 1):
+            if self._checkpoint_point(key, point) is None:
+                return key if key <= 2 else ("cp", key)
+        return 4
 
     def reset(self):
         self.discard_usb_result = True
         self.points.clear()
+        self.extra_checkpoint_points.clear()
         self.via.clear()
         self.checkpoints.clear()
         self.loop.set(False)
@@ -424,11 +651,19 @@ class Planner:
                 self.status.configure(text=f"该路段已避开（{reason}）。", fg=RED)
                 return
             self.network.closed.symmetric_difference_update({position.edge})
+        elif isinstance(self.mode, tuple) and self.mode[0] == "cp":
+            idx = self.mode[1]
+            self.extra_checkpoint_points[idx] = point
+            if 1 <= idx <= len(self.checkpoints) and self.checkpoints[idx - 1][1] is None:
+                save_learned({self.checkpoints[idx - 1][0]: point}, source="manual")
+            self.mode = self.next_selection()
         else:
             if self.mode == 4:
                 self.via.append(point)
             else:
                 self.points[self.mode] = point
+                if self.mode in (1, 2) and len(self.checkpoints) >= self.mode and self.checkpoints[self.mode - 1][1] is None:
+                    save_learned({self.checkpoints[self.mode - 1][0]: point}, source="manual")
                 self.mode = self.next_selection()
         self.replan()
 
@@ -440,7 +675,7 @@ class Planner:
         self.sim_button.configure(state="disabled")
         self.hint.configure(text=f"在地图上选择：{self.selection_name()}")
         checkpoints = self.checkpoints or [(NAMES[i], None) for i in (1, 2)]
-        checkpoint_points = [self.points.get(index, point) if index <= 2 else point
+        checkpoint_points = [self._checkpoint_point(index, point)
                              for index, (_, point) in enumerate(checkpoints, 1)]
         for index, button in enumerate(self.buttons[:4]):
             name, point = NAMES[index], self.points.get(index)
@@ -712,8 +947,9 @@ class Planner:
             if index != 3 or not self.loop.get():
                 self.pin(point, ("起", "A", "B", "终")[index], POINT_COLORS[index])
         for index, (_, point) in enumerate(self.checkpoints, 1):
-            if (index > 2 or index not in self.points) and point is not None:
-                self.pin(point, "AB"[index - 1] if index <= 2 else str(index), POINT_COLORS[1 + (index - 1) % 2])
+            chosen = self._checkpoint_point(index, point)
+            if (index > 2 or index not in self.points) and chosen is not None:
+                self.pin(chosen, "AB"[index - 1] if index <= 2 else str(index), POINT_COLORS[1 + (index - 1) % 2])
         for number, point in enumerate(self.via, 1):
             self.pin(point, str(number), "#53665c")
 

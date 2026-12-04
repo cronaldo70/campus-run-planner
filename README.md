@@ -54,6 +54,7 @@ work\.venv\Scripts\python.exe -B outputs\run-planner\location_sim.py --play-gpx 
 | `outputs/run-planner/run_planner.py` | 旧版规划器（菜单里可开，命令行 `... planner`） |
 | `work/` | 一次性探针脚本、诊断图、建图脚本（`prepare_campus_map.py`） |
 | `outputs/README.md` | 完整使用说明与排查表 |
+| `outputs/PROJECT_HANDOFF.md` | 交接文档：设备现状、数据流、坐标系统、参数、踩过的坑、待办 |
 | `outputs/TEST_REPORT.md` | 分阶段验收记录（含真机截图结论） |
 
 ## 为什么只留一个入口
